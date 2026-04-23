@@ -1,0 +1,148 @@
+
+module transpose_kernels
+    use cudafor
+    implicit none
+
+    integer, parameter :: TILE_DIM = 16
+
+contains
+
+    ! Naive
+
+    attributes(global) subroutine transposeNaive(odata, idata, nx, ny)
+        real, intent(out) :: odata(ny, nx)
+        real, intent(in)  :: idata(nx, ny)
+        integer, value    :: nx, ny
+        integer :: x, y
+
+        x = (blockIdx%x - 1) * blockDim%x + threadIdx%x
+        y = (blockIdx%y - 1) * blockDim%y + threadIdx%y
+
+        if (x <= nx .and. y <= ny) then
+            odata(y, x) = idata(x, y)
+        end if
+    end subroutine transposeNaive
+
+    ! shared memory
+
+    attributes(global) subroutine transposeCoalesced(odata, idata, nx, ny)
+        real, intent(out)   :: odata(ny, nx)
+        real, intent(in)    :: idata(nx, ny)
+        integer, value      :: nx, ny
+        real, shared        :: tile(TILE_DIM, TILE_DIM)
+        integer :: x, y
+
+        
+        x = (blockIdx%x - 1) * blockDim%x + threadIdx%x
+        y = (blockIdx%y - 1) * blockDim%y + threadIdx%y
+
+        if (x <= nx .and. y <= ny) then
+            tile(threadIdx%x, threadIdx%y) = idata(x, y)
+        end if
+
+        call syncthreads()
+
+       
+        x = (blockIdx%y - 1) * blockDim%y + threadIdx%x
+        y = (blockIdx%x - 1) * blockDim%x + threadIdx%y
+
+        if (x <= ny .and. y <= nx) then
+            odata(x, y) = tile(threadIdx%y, threadIdx%x)
+        end if
+    end subroutine transposeCoalesced
+
+end module transpose_kernels
+
+
+program matrix_transpose
+    use cudafor
+    use transpose_kernels
+    implicit none
+
+    integer, parameter :: TILE = TILE_DIM
+
+    integer :: nx, ny, istat
+    type(dim3) :: grid, block
+
+    ! Хостовые массивы
+    real, allocatable :: h_idata(:,:), h_odata_naive(:,:), h_odata_coal(:,:)
+
+    ! Девайс массивы
+    real, device, allocatable :: d_idata(:,:), d_odata(:,:)
+
+    istat = cudaSetDevice(0)
+
+    print *, 'Введите количество столбцов матрицы (nx):'
+    read *, nx
+    print *, 'Введите количество строк матрицы (ny):'
+    read *, ny
+
+    ! Выделение памяти
+    allocate(h_idata(nx, ny), h_odata_naive(ny, nx), h_odata_coal(ny, nx))
+    allocate(d_idata(nx, ny), d_odata(ny, nx))
+
+    ! Инициализация входной матрицы
+    call random_seed()
+    call random_number(h_idata)
+
+    print *, 'Исходная матрица (idata):'
+    call print_matrix(h_idata, nx, ny)
+
+    ! Копирование на девайс
+    d_idata = h_idata
+
+    ! Конфигурация запуска
+    block = dim3(TILE, TILE, 1)
+    grid  = dim3((nx - 1)/TILE + 1, (ny - 1)/TILE + 1, 1)
+
+    ! --- Naive ---
+    d_odata = 0.0
+    call transposeNaive<<<grid, block>>>(d_odata, d_idata, nx, ny)
+    istat = cudaDeviceSynchronize()
+    h_odata_naive = d_odata
+
+    print *, 'Результат (Naive GPU transpose):'
+    call print_matrix(h_odata_naive, ny, nx)
+
+    ! --- shared memory ---
+    d_odata = 0.0
+    call transposeCoalesced<<<grid, block>>>(d_odata, d_idata, nx, ny)
+    istat = cudaDeviceSynchronize()
+    h_odata_coal = d_odata
+
+    print *, 'Результат (Coalesced GPU transpose):'
+    call print_matrix(h_odata_coal, ny, nx)
+
+    ! Проверка совпадения результатов
+    if (all(abs(h_odata_naive - h_odata_coal) < 1.0e-6)) then
+        print *, 'Naive и Coalesced дают одинаковый результат!'
+    else
+        print *, 'Ошибка: результаты не совпадают!'
+    end if
+
+    deallocate(h_idata, h_odata_naive, h_odata_coal, d_idata, d_odata)
+
+contains
+
+    subroutine print_matrix(a, rows, cols)
+        real, intent(in) :: a(:,:)
+        integer, intent(in) :: rows, cols
+        integer :: i, j, max_rows, max_cols
+
+        max_rows = min(rows, 6)
+        max_cols = min(cols, 6)
+
+        do i = 1, max_rows
+            write(*, '(A)', advance='no') '  ['
+            do j = 1, max_cols
+                write(*, '(F7.3)', advance='no') a(i, j)
+                if (j < max_cols) write(*, '(A)', advance='no') ', '
+            end do
+            if (cols > max_cols) write(*, '(A)', advance='no') ', ...'
+            write(*, '(A)') ']'
+        end do
+        if (rows > max_rows) print *, '  ...'
+        print *
+    end subroutine print_matrix
+
+end program matrix_transpose             

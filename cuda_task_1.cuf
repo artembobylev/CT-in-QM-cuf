@@ -1,0 +1,164 @@
+!Первое заданик
+module array_ops
+    use cudafor
+    implicit none
+
+contains
+
+    attributes(global) subroutine add_kernel(a, b, c, n)
+        real, device :: a(*), b(*), c(*)
+        integer, value :: n
+        integer :: i
+
+        i = (blockIdx%x - 1) * blockDim%x + threadIdx%x
+        if (i <= n) c(i) = a(i) + b(i)
+    end subroutine add_kernel
+
+end module array_ops
+
+
+program array_addition
+    use cudafor
+    use array_ops
+    implicit none
+
+    integer, parameter :: threads_per_block = 256
+
+    integer :: n, m, dim_type, istat
+
+    ! Хостовые массивы
+    real, allocatable :: h_a1(:), h_b1(:), h_c_cpu1(:), h_c_gpu1(:)
+    real, allocatable :: h_a2(:,:), h_b2(:,:), h_c_cpu2(:,:), h_c_gpu2(:,:)
+
+    ! Девайс массивы
+    real, device, allocatable :: d_a1(:), d_b1(:), d_c1(:)
+    real, device, allocatable :: d_a2(:,:), d_b2(:,:), d_c2(:,:)
+
+    ! Выбор GPU 
+    istat = cudaSetDevice(0)
+
+    print *, 'Выберите тип массива:'
+    print *, '  1 — Одномерный'
+    print *, '  2 — Двумерный'
+    read *, dim_type
+
+    select case (dim_type)
+
+    case (1)
+        print *, 'Введите размер массива:'
+        read *, n
+
+        ! Выделение памяти на хосте и девайсе
+        allocate(h_a1(n), h_b1(n), h_c_cpu1(n), h_c_gpu1(n))
+        allocate(d_a1(n), d_b1(n), d_c1(n))
+
+        ! Инициализация данных на хосте
+        call random_seed()
+        call random_number(h_a1)
+        call random_number(h_b1)
+
+        print *, 'Массив a:'; call print_1d(h_a1, n)
+        print *, 'Массив b:'; call print_1d(h_b1, n)
+
+        ! Копирование данных на девайс
+        d_a1 = h_a1
+        d_b1 = h_b1
+
+        ! Запуск ядра
+        call add_kernel<<<(n - 1)/threads_per_block + 1, threads_per_block>>>(d_a1, d_b1, d_c1, n)
+
+        ! Синхронизация
+        istat = cudaDeviceSynchronize()
+
+        ! Копирование результата с девайса на хост
+        h_c_gpu1 = d_c1
+
+        ! Вычисление на CPU для сравнения
+        h_c_cpu1 = h_a1 + h_b1
+
+        print *, 'Результат CPU:'; call print_1d(h_c_cpu1, n)
+        print *, 'Результат GPU:'; call print_1d(h_c_gpu1, n)
+
+        deallocate(h_a1, h_b1, h_c_cpu1, h_c_gpu1, d_a1, d_b1, d_c1)
+
+    case (2)
+        print *, 'Введите количество строк:'
+        read *, n
+        print *, 'Введите количество столбцов:'
+        read *, m
+
+        ! Выделение памяти на хосте и девайсе
+        allocate(h_a2(n,m), h_b2(n,m), h_c_cpu2(n,m), h_c_gpu2(n,m))
+        allocate(d_a2(n,m), d_b2(n,m), d_c2(n,m))
+
+        ! Инициализация данных на хосте
+        call random_seed()
+        call random_number(h_a2)
+        call random_number(h_b2)
+
+        print *, 'Массив a:'; call print_2d(h_a2, n, m)
+        print *, 'Массив b:'; call print_2d(h_b2, n, m)
+
+        ! Копирование данных на девайс
+        d_a2 = h_a2
+        d_b2 = h_b2
+
+        ! Запуск ядра (двумерный массив разворачивается в одномерный)
+        call add_kernel<<<(n*m - 1)/threads_per_block + 1, threads_per_block>>>(d_a2, d_b2, d_c2, n*m)
+
+        ! Синхронизация
+        istat = cudaDeviceSynchronize()
+
+        ! Копирование результата с девайса на хост
+        h_c_gpu2 = d_c2
+
+        ! Вычисление на CPU для сравнения
+        h_c_cpu2 = h_a2 + h_b2
+
+        print *, 'Результат CPU:'; call print_2d(h_c_cpu2, n, m)
+        print *, 'Результат GPU:'; call print_2d(h_c_gpu2, n, m)
+
+        deallocate(h_a2, h_b2, h_c_cpu2, h_c_gpu2, d_a2, d_b2, d_c2)
+
+    case default
+        print *, 'Ошибка: введите 1 или 2'
+
+    end select
+
+contains
+
+    subroutine print_1d(a, n)
+        real, intent(in) :: a(:)
+        integer, intent(in) :: n
+        integer :: i
+
+        write(*, '(A)', advance='no') '  ('
+        do i = 1, min(n, 10)
+            write(*, '(F8.3)', advance='no') a(i)
+            if (i < min(n, 10)) write(*, '(A)', advance='no') ', '
+        end do
+        if (n > 10) write(*, '(A)', advance='no') ', ...'
+        write(*, '(A)') ')'
+    end subroutine print_1d
+
+    subroutine print_2d(a, n, m)
+        real, intent(in) :: a(:,:)
+        integer, intent(in) :: n, m
+        integer :: i, j, max_rows, max_cols
+
+        max_rows = min(n, 5)
+        max_cols = min(m, 8)
+
+        do i = 1, max_rows
+            write(*, '(A)', advance='no') '  ['
+            do j = 1, max_cols
+                write(*, '(F8.3)', advance='no') a(i, j)
+                if (j < max_cols) write(*, '(A)', advance='no') ', '
+            end do
+            if (m > max_cols) write(*, '(A)', advance='no') ', ...'
+            write(*, '(A)') ']'
+        end do
+        if (n > max_rows) print *, '  ...'
+    end subroutine print_2d
+
+end program array_addition

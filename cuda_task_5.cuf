@@ -1,0 +1,247 @@
+module gemm_streams
+    use cudafor
+    use cublas_v2
+    implicit none
+
+contains
+
+    subroutine check_alloc(status, name)
+        integer, intent(in)          :: status
+        character(len=*), intent(in) :: name
+        if (status /= 0) then
+            write(*, '(A, A, A, I0)') 'Allocation ERROR [', name, ']: ', status
+            stop
+        end if
+    end subroutine check_alloc
+
+    subroutine check_cuda(status, name)
+        integer, intent(in)          :: status
+        character(len=*), intent(in) :: name
+        if (status /= cudaSuccess) then
+            write(*, '(A, A, A, I0)') 'CUDA ERROR [', name, ']: ', status
+            stop
+        end if
+    end subroutine check_cuda
+
+    subroutine check_cublas(status, name)
+        integer, intent(in)          :: status
+        character(len=*), intent(in) :: name
+        if (status /= CUBLAS_STATUS_SUCCESS) then
+            write(*, '(A, A, A, I0)') 'cuBLAS ERROR [', name, ']: ', status
+            stop
+        end if
+    end subroutine check_cublas
+
+    ! Последовательное перемножение — каждая подматрица B грузится и
+    ! перемножается по очереди, без перекрытия передачи и вычислений
+    subroutine gemm_serial(h_A, h_B, h_C, nstreams, t_ms)
+        real(8), intent(in)  :: h_A(:,:), h_B(:,:)
+        real(8), intent(out) :: h_C(:,:)
+        integer, intent(in)  :: nstreams
+        real,    intent(out) :: t_ms
+
+        integer :: M, N, K_large, istream, szpart, shift, szpart_max, istat
+        real(8), parameter :: alpha = 1.d0, beta = 0.d0
+
+        real(8), device, allocatable :: d_A(:,:), d_B(:,:), d_C(:,:)
+        type(cublasHandle) :: handle
+        type(cudaEvent)    :: ev_start, ev_stop
+
+        M       = size(h_A, 1)
+        N       = size(h_A, 2)
+        K_large = size(h_B, 2)
+        szpart_max = (K_large + nstreams - 1) / nstreams
+
+        allocate(d_A(M, N), stat=istat)
+        call check_alloc(istat, 'serial d_A')
+        allocate(d_B(N, szpart_max), stat=istat)
+        call check_alloc(istat, 'serial d_B')
+        allocate(d_C(M, szpart_max), stat=istat)
+        call check_alloc(istat, 'serial d_C')
+
+        istat = cublasCreate(handle);      call check_cublas(istat, 'serial cublasCreate')
+        istat = cudaEventCreate(ev_start); call check_cuda(istat, 'serial ev_start')
+        istat = cudaEventCreate(ev_stop);  call check_cuda(istat, 'serial ev_stop')
+
+        d_A = h_A
+
+        istat = cudaEventRecord(ev_start, 0)
+
+        do istream = 0, nstreams - 1
+            szpart = K_large / nstreams
+            if (istream == nstreams - 1) szpart = szpart + mod(K_large, nstreams)
+            shift = (K_large / nstreams) * istream
+
+            ! Синхронная загрузка подматрицы B
+            d_B(1:N, 1:szpart) = h_B(1:N, shift+1 : shift+szpart)
+
+            istat = cublasDgemm_v2(handle, CUBLAS_OP_N, CUBLAS_OP_N, &
+                                   M, szpart, N, alpha, &
+                                   d_A, M, d_B, N, beta, d_C, M)
+            call check_cublas(istat, 'serial cublasDgemm')
+
+            istat = cudaDeviceSynchronize()
+            call check_cuda(istat, 'serial sync')
+
+            ! Синхронная выгрузка результата
+            h_C(1:M, shift+1 : shift+szpart) = d_C(1:M, 1:szpart)
+        end do
+
+        istat = cudaEventRecord(ev_stop, 0)
+        istat = cudaEventSynchronize(ev_stop); call check_cuda(istat, 'serial ev sync')
+        istat = cudaEventElapsedTime(t_ms, ev_start, ev_stop)
+
+        istat = cublasDestroy(handle)
+        istat = cudaEventDestroy(ev_start)
+        istat = cudaEventDestroy(ev_stop)
+        deallocate(d_A, d_B, d_C)
+    end subroutine gemm_serial
+
+    ! Конкурентное перемножение — передача данных и вычисления перекрываются
+    ! между streams: пока один stream считает, другой грузит следующую часть B
+    subroutine gemm_concurrent(h_A, h_B, h_C, nstreams, t_ms)
+        real(8), intent(in)  :: h_A(:,:), h_B(:,:)
+        real(8), intent(out) :: h_C(:,:)
+        integer, intent(in)  :: nstreams
+        real,    intent(out) :: t_ms
+
+        integer :: M, N, K_large, istream, szpart, shift, szpart_max, istat, i
+        real(8), parameter :: alpha = 1.d0, beta = 0.d0
+
+        real(8), device, allocatable         :: d_A(:,:)
+        real(8), device, allocatable, target :: d_B_all(:,:), d_C_all(:,:)
+        real(8), device, pointer             :: d_B_ptr(:,:), d_C_ptr(:,:)
+
+        integer(cuda_stream_kind), allocatable :: stream(:)
+        type(cublasHandle),        allocatable :: handle(:)
+        type(cudaEvent) :: ev_start, ev_stop
+
+        M       = size(h_A, 1)
+        N       = size(h_A, 2)
+        K_large = size(h_B, 2)
+        szpart_max = (K_large + nstreams - 1) / nstreams
+
+        allocate(stream(0:nstreams-1), handle(0:nstreams-1), stat=istat)
+        call check_alloc(istat, 'concurrent stream/handle')
+
+        do i = 0, nstreams - 1
+            istat = cudaStreamCreate(stream(i)); call check_cuda(istat, 'streamCreate')
+            istat = cublasCreate(handle(i));     call check_cublas(istat, 'cublasCreate')
+            istat = cublasSetStream(handle(i), stream(i))
+            call check_cublas(istat, 'cublasSetStream')
+        end do
+
+        allocate(d_A(M, N), stat=istat)
+        call check_alloc(istat, 'concurrent d_A')
+        allocate(d_B_all(N, szpart_max * nstreams), stat=istat)
+        call check_alloc(istat, 'concurrent d_B_all')
+        allocate(d_C_all(M, szpart_max * nstreams), stat=istat)
+        call check_alloc(istat, 'concurrent d_C_all')
+
+        istat = cudaEventCreate(ev_start); call check_cuda(istat, 'concurrent ev_start')
+        istat = cudaEventCreate(ev_stop);  call check_cuda(istat, 'concurrent ev_stop')
+
+        d_A = h_A
+        istat = cudaDeviceSynchronize(); call check_cuda(istat, 'concurrent A sync')
+
+        istat = cudaEventRecord(ev_start, 0)
+
+        do istream = 0, nstreams - 1
+            szpart = K_large / nstreams
+            if (istream == nstreams - 1) szpart = szpart + mod(K_large, nstreams)
+            shift = (K_large / nstreams) * istream
+
+            d_B_ptr => d_B_all(1:N, istream*szpart_max+1 : istream*szpart_max+szpart)
+            d_C_ptr => d_C_all(1:M, istream*szpart_max+1 : istream*szpart_max+szpart)
+
+            ! Асинхронная загрузка подматрицы B в stream
+            istat = cublasSetVectorAsync(N * szpart, 8, &
+                        h_B(1, shift+1), 1, d_B_ptr(1,1), 1, stream(istream))
+            call check_cublas(istat, 'concurrent SetVectorAsync B')
+
+            ! Умножение в том же stream — автоматически после загрузки
+            istat = cublasDgemm_v2(handle(istream), CUBLAS_OP_N, CUBLAS_OP_N, &
+                                   M, szpart, N, alpha, &
+                                   d_A, M, d_B_ptr, N, beta, d_C_ptr, M)
+            call check_cublas(istat, 'concurrent cublasDgemm')
+
+            ! Асинхронная выгрузка результата в том же stream
+            istat = cublasGetVectorAsync(M * szpart, 8, &
+                        d_C_ptr(1,1), 1, h_C(1, shift+1), 1, stream(istream))
+            call check_cublas(istat, 'concurrent GetVectorAsync C')
+        end do
+
+        istat = cudaDeviceSynchronize();       call check_cuda(istat, 'concurrent final sync')
+        istat = cudaEventRecord(ev_stop, 0)
+        istat = cudaEventSynchronize(ev_stop); call check_cuda(istat, 'concurrent ev sync')
+        istat = cudaEventElapsedTime(t_ms, ev_start, ev_stop)
+
+        do i = 0, nstreams - 1
+            istat = cublasDestroy(handle(i))
+            istat = cudaStreamDestroy(stream(i))
+        end do
+        istat = cudaEventDestroy(ev_start)
+        istat = cudaEventDestroy(ev_stop)
+        deallocate(stream, handle, d_A, d_B_all, d_C_all)
+    end subroutine gemm_concurrent
+
+end module gemm_streams
+
+
+program dgemm_streams
+    use cudafor
+    use cublas_v2
+    use gemm_streams
+    implicit none
+
+    integer, parameter :: M        = 512
+    integer, parameter :: N        = 512
+    integer, parameter :: K_large  = 4096
+    integer, parameter :: NSTREAMS = 4
+
+    
+    real(8), allocatable, pinned :: h_A(:,:), h_B(:,:)
+    real(8), allocatable, pinned :: h_C_serial(:,:), h_C_concurrent(:,:)
+
+    real    :: t_serial_ms, t_concurrent_ms
+    real(8) :: flops, speedup
+    integer :: istat
+
+    istat = cudaSetDevice(0)
+
+    allocate(h_A(M, N),                  stat=istat); call check_alloc(istat, 'h_A')
+    allocate(h_B(N, K_large),            stat=istat); call check_alloc(istat, 'h_B')
+    allocate(h_C_serial(M, K_large),     stat=istat); call check_alloc(istat, 'h_C_serial')
+    allocate(h_C_concurrent(M, K_large), stat=istat); call check_alloc(istat, 'h_C_concurrent')
+
+    call random_seed()
+    call random_number(h_A)
+    call random_number(h_B)
+
+    flops = 2.d0 * dble(M) * dble(N) * dble(K_large)
+
+    call gemm_serial    (h_A, h_B, h_C_serial,     NSTREAMS, t_serial_ms)
+    call gemm_concurrent(h_A, h_B, h_C_concurrent, NSTREAMS, t_concurrent_ms)
+
+    speedup = dble(t_serial_ms) / dble(t_concurrent_ms)
+
+    ! --- Результаты ---
+    write(*,'(A)') '=============================================================='
+    write(*,'(A25, 4X, A8, 4X, A10)') 'Routine', 'ms', 'GFLOP/s'
+    write(*,'(A)') '--------------------------------------------------------------'
+    write(*,'(A25, 4X, F8.2, 4X, F10.3)') 'Serial', &
+        t_serial_ms, flops / (dble(t_serial_ms) * 1.d-3) / 1.d9
+    write(*,'(A25, 4X, F8.2, 4X, F10.3)') 'Concurrent', &
+        t_concurrent_ms, flops / (dble(t_concurrent_ms) * 1.d-3) / 1.d9
+    write(*,'(A)') '--------------------------------------------------------------'
+    write(*,'(A25, 4X, F8.2, A)') 'Speedup', speedup, 'x'
+    write(*,'(A)') '=============================================================='
+    write(*,*)
+
+    ! --- Проверка корректности ---
+    write(*,'(A,ES11.3)') 'max|serial - concurrent| = ', &
+        maxval(abs(h_C_serial - h_C_concurrent))
+
+    deallocate(h_A, h_B, h_C_serial, h_C_concurrent)
+
+end program dgemm_streams

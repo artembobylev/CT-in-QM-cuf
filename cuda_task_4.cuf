@@ -1,0 +1,302 @@
+module dgemm_kernels
+    use cudafor
+    implicit none
+
+    integer, parameter :: TILE_DIM = 16
+
+contains
+
+    ! 1) Наивное перемножение с НЕПРАВИЛЬНЫМ доступом к памяти
+    ! Неправильно: внутренний цикл идёт по k — для C и A это шаг по строкам
+    attributes(global) subroutine dgemm_naive_bad(A, B, C, m, n, k)
+        real(8), intent(in)  :: A(m, k), B(k, n)
+        real(8), intent(out) :: C(m, n)
+        integer, value       :: m, n, k
+        integer :: row, col, i
+        real(8) :: acc
+
+        ! row — строка, col — столбец результата
+        col = (blockIdx%x - 1) * blockDim%x + threadIdx%x
+        row = (blockIdx%y - 1) * blockDim%y + threadIdx%y
+
+        if (row <= m .and. col <= n) then
+            acc = 0.d0
+            do i = 1, k
+                ! A(row, i) — шаг по строкам = stride m (плохо для GPU)
+                ! B(i, col) — шаг по строкам = stride k (плохо для GPU)
+                acc = acc + A(row, i) * B(i, col)
+            end do
+            C(row, col) = acc
+        end if
+    end subroutine dgemm_naive_bad
+
+    ! 2) Наивное перемножение с ПРАВИЛЬНЫМ доступом к памяти
+    ! Правильно: потоки идут по столбцу (row меняется быстро) 
+    attributes(global) subroutine dgemm_naive_good(A, B, C, m, n, k)
+        real(8), intent(in)  :: A(m, k), B(k, n)
+        real(8), intent(out) :: C(m, n)
+        integer, value       :: m, n, k
+        integer :: row, col, i
+        real(8) :: acc
+
+        ! threadIdx%x — быстро меняющийся индекс
+        row = (blockIdx%x - 1) * blockDim%x + threadIdx%x
+        col = (blockIdx%y - 1) * blockDim%y + threadIdx%y
+
+        if (row <= m .and. col <= n) then
+            acc = 0.d0
+            do i = 1, k
+                ! A(row, i) — соседние потоки читают A(row, row+1, ...) 
+                ! B(i, col) — одно значение на весь warp (broadcast)
+                acc = acc + A(row, i) * B(i, col)
+            end do
+            C(row, col) = acc
+        end if
+    end subroutine dgemm_naive_good
+
+    ! 3) Блочное перемножение через shared memory
+    attributes(global) subroutine dgemm_tiled(A, B, C, m, n, k)
+        real(8), intent(in)  :: A(m, k), B(k, n)
+        real(8), intent(out) :: C(m, n)
+        integer, value       :: m, n, k
+        real(8), shared :: tileA(TILE_DIM, TILE_DIM)
+        real(8), shared :: tileB(TILE_DIM, TILE_DIM)
+        integer :: row, col, t, i
+        real(8) :: acc
+
+        row = (blockIdx%x - 1) * blockDim%x + threadIdx%x
+        col = (blockIdx%y - 1) * blockDim%y + threadIdx%y
+
+        acc = 0.d0
+
+        ! Проходим по блокам вдоль размерности k
+        do t = 0, (k - 1) / TILE_DIM
+            ! Загружаем блоки A в shared memory
+            if (row <= m .and. (t * TILE_DIM + threadIdx%y) <= k) then
+                tileA(threadIdx%x, threadIdx%y) = A(row, t * TILE_DIM + threadIdx%y)
+            else
+                tileA(threadIdx%x, threadIdx%y) = 0.d0
+            end if
+
+            ! Загружаем блоки B в shared memory
+            if (col <= n .and. (t * TILE_DIM + threadIdx%x) <= k) then
+                tileB(threadIdx%x, threadIdx%y) = B(t * TILE_DIM + threadIdx%x, col)
+            else
+                tileB(threadIdx%x, threadIdx%y) = 0.d0
+            end if
+
+            call syncthreads()
+
+            ! Умножаем блоки
+            do i = 1, TILE_DIM
+                acc = acc + tileA(threadIdx%x, i) * tileB(i, threadIdx%y)
+            end do
+
+            call syncthreads()
+        end do
+
+        if (row <= m .and. col <= n) then
+            C(row, col) = acc
+        end if
+    end subroutine dgemm_tiled
+
+end module dgemm_kernels
+
+
+program dgemm_compare
+    use cudafor
+    use cublas_v2
+    use dgemm_kernels
+    implicit none
+
+    integer, parameter :: m = 1024, n = 1024, k = 1024
+    integer, parameter :: TILE = TILE_DIM
+
+    ! Хостовые массивы
+    real(8), allocatable :: A(:,:), B(:,:), C(:,:), C_ref(:,:)
+
+    ! Девайс массивы
+    real(8), device, allocatable :: d_A(:,:), d_B(:,:), d_C(:,:)
+
+    real(8), parameter :: alpha = 1.d0, beta = 0.d0
+    integer :: lda = m, ldb = k, ldc = m
+
+    type(cublasHandle) :: handle
+    type(dim3)         :: grid, block
+
+    ! Для замера времени
+    type(cudaEvent)  :: t_start, t_stop
+    real(4)            :: elapsed_ms
+    real(8)            :: gflops, gbytes, bandwidth
+
+    ! Количество операций и обращений к памяти для матрицы m x n x k
+    ! FLOPS = 2 * m * n * k (умножение + сложение на каждый элемент)
+    real(8), parameter :: flops  = 2.d0 * m * n * k
+    ! Bytes = (A: m*k + B: k*n + C: m*n) * sizeof(real(8))
+    real(8), parameter :: bytes  = 8.d0 * (m*k + k*n + m*n)
+
+    integer :: istat
+
+    ! --- Выделение памяти ---
+    allocate(A(m,k), B(k,n), C(m,n), C_ref(m,n), stat=istat)
+    call check_alloc(istat, 'host arrays')
+
+    allocate(d_A(m,k), d_B(k,n), d_C(m,n), stat=istat)
+    call check_alloc(istat, 'device arrays')
+
+    ! --- Инициализация ---
+    call random_seed()
+    call random_number(A)
+    call random_number(B)
+    C = 0.d0
+
+    d_A = A
+    d_B = B
+
+    ! --- CUDA события для замера времени ---
+    istat = cudaEventCreate(t_start)
+    call check_cuda(istat, 'cudaEventCreate start')
+    istat = cudaEventCreate(t_stop)
+    call check_cuda(istat, 'cudaEventCreate stop')
+
+    ! --- Конфигурация запуска ---
+    block = dim3(TILE, TILE, 1)
+    grid  = dim3((m - 1)/TILE + 1, (n - 1)/TILE + 1, 1)
+
+    write(*,*) '===== DGEMM сравнение (m=n=k=', m, ') ====='
+    write(*,*)
+
+    ! =========================================================
+    ! 1) Наивное — плохой доступ
+    ! =========================================================
+    d_C = 0.d0
+    istat = cudaEventRecord(t_start, 0)
+    call dgemm_naive_bad<<<grid, block>>>(d_A, d_B, d_C, m, n, k)
+    istat = cudaEventRecord(t_stop, 0)
+    istat = cudaEventSynchronize(t_stop)
+    call check_cuda(istat, 'naive_bad sync')
+
+    istat = cudaEventElapsedTime(elapsed_ms, t_start, t_stop)
+    C = d_C
+
+    gflops    = flops / (elapsed_ms * 1.d-3) / 1.d9
+    bandwidth = bytes / (elapsed_ms * 1.d-3) / 1.d9
+
+    write(*,*) '--- 1) Naive (плохой доступ) ---'
+    write(*,'(A, F10.3, A)') '  Время:       ', elapsed_ms,  ' мс'
+    write(*,'(A, F10.3, A)') '  Производит.: ', gflops,      ' GFLOP/s'
+    write(*,'(A, F10.3, A)') '  Пропускная:  ', bandwidth,   ' GB/s'
+    write(*,'(A, F12.6)')    '  Ошибка:', maxval(abs(C - matmul(A, B)))
+    write(*,*)
+
+    ! =========================================================
+    ! 2) Наивное — хороший доступ
+    ! =========================================================
+    d_C = 0.d0
+    istat = cudaEventRecord(t_start, 0)
+    call dgemm_naive_good<<<grid, block>>>(d_A, d_B, d_C, m, n, k)
+    istat = cudaEventRecord(t_stop, 0)
+    istat = cudaEventSynchronize(t_stop)
+    call check_cuda(istat, 'naive_good sync')
+
+    istat = cudaEventElapsedTime(elapsed_ms, t_start, t_stop)
+    C = d_C
+
+    gflops    = flops / (elapsed_ms * 1.d-3) / 1.d9
+    bandwidth = bytes / (elapsed_ms * 1.d-3) / 1.d9
+
+    write(*,*) '--- 2) Naive (хороший доступ) ---'
+    write(*,'(A, F10.3, A)') '  Время:       ', elapsed_ms,  ' мс'
+    write(*,'(A, F10.3, A)') '  Производит.: ', gflops,      ' GFLOP/s'
+    write(*,'(A, F10.3, A)') '  Пропускная:  ', bandwidth,   ' GB/s'
+    write(*,'(A, F12.6)')    '  Ошибка:', maxval(abs(C - matmul(A, B)))
+    write(*,*)
+
+    ! =========================================================
+    ! 3) Блочное перемножение (tiled)
+    ! =========================================================
+    d_C = 0.d0
+    istat = cudaEventRecord(t_start, 0)
+    call dgemm_tiled<<<grid, block>>>(d_A, d_B, d_C, m, n, k)
+    istat = cudaEventRecord(t_stop, 0)
+    istat = cudaEventSynchronize(t_stop)
+    call check_cuda(istat, 'tiled sync')
+
+    istat = cudaEventElapsedTime(elapsed_ms, t_start, t_stop)
+    C = d_C
+
+    gflops    = flops / (elapsed_ms * 1.d-3) / 1.d9
+    bandwidth = bytes / (elapsed_ms * 1.d-3) / 1.d9
+
+    write(*,*) '--- 3) Блочное перемножение (shared memory) ---'
+    write(*,'(A, F10.3, A)') '  Время:       ', elapsed_ms,  ' мс'
+    write(*,'(A, F10.3, A)') '  Производит.: ', gflops,      ' GFLOP/s'
+    write(*,'(A, F10.3, A)') '  Пропускная:  ', bandwidth,   ' GB/s'
+    write(*,'(A, F12.6)')    '  Ошибка:', maxval(abs(C - matmul(A, B)))
+    write(*,*)
+
+    ! =========================================================
+    ! 4) cuBLAS dgemm 
+    ! =========================================================
+    istat = cublasCreate(handle)
+    call check_cublas(istat, 'cublasCreate')
+
+    d_C = 0.d0
+    istat = cudaEventRecord(t_start, 0)
+    istat = cublasDgemm_v2(handle, CUBLAS_OP_N, CUBLAS_OP_N, &
+                           m, n, k, alpha, d_A, lda, d_B, ldb, beta, d_C, ldc)
+    call check_cublas(istat, 'cublasDgemm')
+    istat = cudaEventRecord(t_stop, 0)
+    istat = cudaEventSynchronize(t_stop)
+
+    istat = cudaEventElapsedTime(elapsed_ms, t_start, t_stop)
+    C_ref = d_C
+
+    gflops    = flops / (elapsed_ms * 1.d-3) / 1.d9
+    bandwidth = bytes / (elapsed_ms * 1.d-3) / 1.d9
+
+    write(*,*) '--- 4) cuBLAS dgemm ---'
+    write(*,'(A, F10.3, A)') '  Время:       ', elapsed_ms,  ' мс'
+    write(*,'(A, F10.3, A)') '  Производит.: ', gflops,      ' GFLOP/s'
+    write(*,'(A, F10.3, A)') '  Пропускная:  ', bandwidth,   ' GB/s'
+    write(*,'(A, F12.6)')    '  Ошибка:', maxval(abs(C_ref - matmul(A, B)))
+    write(*,*)
+
+    istat = cublasDestroy(handle)
+    call check_cublas(istat, 'cublasDestroy')
+
+    ! --- Очистка ---
+    istat = cudaEventDestroy(t_start)
+    istat = cudaEventDestroy(t_stop)
+    deallocate(A, B, C, C_ref, d_A, d_B, d_C)
+
+contains
+
+    subroutine check_alloc(status, name)
+        integer, intent(in)          :: status
+        character(len=*), intent(in) :: name
+        if (status /= 0) then
+            write(*, '(A, A, A, I0)') 'Allocation ERROR [', name, ']: ', status
+            stop
+        end if
+    end subroutine check_alloc
+
+    subroutine check_cuda(status, name)
+        integer, intent(in)          :: status
+        character(len=*), intent(in) :: name
+        if (status /= cudaSuccess) then
+            write(*, '(A, A, A, I0)') 'CUDA ERROR [', name, ']: ', status
+            stop
+        end if
+    end subroutine check_cuda
+
+    subroutine check_cublas(status, name)
+        integer, intent(in)          :: status
+        character(len=*), intent(in) :: name
+        if (status /= CUBLAS_STATUS_SUCCESS) then
+            write(*, '(A, A, A, I0)') 'cuBLAS ERROR [', name, ']: ', status
+            stop
+        end if
+    end subroutine check_cublas
+
+end program dgemm_compare

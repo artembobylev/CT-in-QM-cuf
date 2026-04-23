@@ -1,0 +1,269 @@
+module transpose_kernels
+    use cudafor
+    implicit none
+
+    integer, parameter :: TILE_DIM   = 32
+    integer, parameter :: BLOCK_ROWS = 8
+
+contains
+
+    ! Копирование через shared memory (эталон пропускной способности)
+    attributes(global) subroutine copy_shared_kernel(odata, idata, nx, ny)
+        real, intent(out) :: odata(nx, ny)
+        real, intent(in)  :: idata(nx, ny)
+        integer, value    :: nx, ny
+        real, shared      :: tile(TILE_DIM, TILE_DIM)
+        integer :: x, y, j
+
+        x = (blockIdx%x - 1) * TILE_DIM + threadIdx%x
+        y = (blockIdx%y - 1) * TILE_DIM + threadIdx%y
+
+        do j = 0, TILE_DIM - 1, BLOCK_ROWS
+            tile(threadIdx%x, threadIdx%y + j) = idata(x, y + j)
+        end do
+        call syncthreads()
+
+        do j = 0, TILE_DIM - 1, BLOCK_ROWS
+            odata(x, y + j) = tile(threadIdx%x, threadIdx%y + j)
+        end do
+    end subroutine copy_shared_kernel
+
+    ! Наивное транспонирование (один поток — один элемент)
+    attributes(global) subroutine transpose_naive_kernel(odata, idata, rows, cols)
+        real, intent(out) :: odata(cols, rows)
+        real, intent(in)  :: idata(rows, cols)
+        integer, value    :: rows, cols
+        integer :: row, col
+
+        row = (blockIdx%x - 1) * blockDim%x + threadIdx%x
+        col = (blockIdx%y - 1) * blockDim%y + threadIdx%y
+
+        if (row <= rows .and. col <= cols) odata(col, row) = idata(row, col)
+    end subroutine transpose_naive_kernel
+
+    ! Транспонирование через shared memory с банковскими конфликтами
+    attributes(global) subroutine transpose_bank_conflict_kernel(odata, idata, nx, ny)
+        real, intent(out) :: odata(ny, nx)
+        real, intent(in)  :: idata(nx, ny)
+        integer, value    :: nx, ny
+        real, shared      :: tile(TILE_DIM, TILE_DIM)
+        integer :: x, y, j
+
+        x = (blockIdx%x - 1) * TILE_DIM + threadIdx%x
+        y = (blockIdx%y - 1) * TILE_DIM + threadIdx%y
+
+        do j = 0, TILE_DIM - 1, BLOCK_ROWS
+            tile(threadIdx%x, threadIdx%y + j) = idata(x, y + j)
+        end do
+        call syncthreads()
+
+        x = (blockIdx%y - 1) * TILE_DIM + threadIdx%x
+        y = (blockIdx%x - 1) * TILE_DIM + threadIdx%y
+
+        ! tile(ty+j, tx): stride=TILE_DIM=32 → 32-way банковский конфликт
+        do j = 0, TILE_DIM - 1, BLOCK_ROWS
+            odata(x, y + j) = tile(threadIdx%y + j, threadIdx%x)
+        end do
+    end subroutine transpose_bank_conflict_kernel
+
+    ! Транспонирование через shared memory без банковских конфликтов
+    attributes(global) subroutine transpose_no_conflict_kernel(odata, idata, nx, ny)
+        real, intent(out) :: odata(ny, nx)
+        real, intent(in)  :: idata(nx, ny)
+        integer, value    :: nx, ny
+        ! +1 padding: stride=TILE_DIM+1=33, gcd(33,32)=1 → конфликтов нет
+        real, shared      :: tile(TILE_DIM + 1, TILE_DIM)
+        integer :: x, y, j
+
+        x = (blockIdx%x - 1) * TILE_DIM + threadIdx%x
+        y = (blockIdx%y - 1) * TILE_DIM + threadIdx%y
+
+        do j = 0, TILE_DIM - 1, BLOCK_ROWS
+            tile(threadIdx%x, threadIdx%y + j) = idata(x, y + j)
+        end do
+        call syncthreads()
+
+        x = (blockIdx%y - 1) * TILE_DIM + threadIdx%x
+        y = (blockIdx%x - 1) * TILE_DIM + threadIdx%y
+
+        do j = 0, TILE_DIM - 1, BLOCK_ROWS
+            odata(x, y + j) = tile(threadIdx%y + j, threadIdx%x)
+        end do
+    end subroutine transpose_no_conflict_kernel
+
+    ! Обёртка: прогрев + замер времени num_reps запусков
+    subroutine run_kernel(kernel_id, a, b, t_ms, num_reps)
+        integer, intent(in)  :: kernel_id   ! 1=copy 2=naive 3=bank 4=nobank
+        real,    intent(in)  :: a(:,:)
+        real,    intent(out) :: b(:,:)
+        real,    intent(out) :: t_ms
+        integer, intent(in)  :: num_reps
+
+        real, device, allocatable :: d_a(:,:), d_b(:,:)
+        type(dim3)      :: grid, block
+        type(cudaEvent) :: ev_start, ev_stop
+        integer         :: nx, ny, i, istat
+        integer, parameter :: BLK_NAIVE = 16
+
+        nx = size(a, 1)
+        ny = size(a, 2)
+
+        istat = cudaEventCreate(ev_start)
+        call check_cuda(istat, 'cudaEventCreate start')
+        istat = cudaEventCreate(ev_stop)
+        call check_cuda(istat, 'cudaEventCreate stop')
+
+        if (kernel_id == 2) then
+            allocate(d_a(nx, ny), d_b(ny, nx))
+            d_a   = a
+            block = dim3(BLK_NAIVE, BLK_NAIVE, 1)
+            grid  = dim3((nx + BLK_NAIVE - 1) / BLK_NAIVE, &
+                         (ny + BLK_NAIVE - 1) / BLK_NAIVE, 1)
+
+            call transpose_naive_kernel<<<grid, block>>>(d_b, d_a, nx, ny)
+            istat = cudaDeviceSynchronize()
+
+            istat = cudaEventRecord(ev_start, 0)
+            do i = 1, num_reps
+                call transpose_naive_kernel<<<grid, block>>>(d_b, d_a, nx, ny)
+            end do
+        else
+            if (kernel_id == 1) then
+                allocate(d_a(nx, ny), d_b(nx, ny))
+            else
+                allocate(d_a(nx, ny), d_b(ny, nx))
+            end if
+            d_a   = a
+            block = dim3(TILE_DIM, BLOCK_ROWS, 1)
+            grid  = dim3(nx / TILE_DIM, ny / TILE_DIM, 1)
+
+            select case (kernel_id)
+            case (1); call copy_shared_kernel<<<grid, block>>>(d_b, d_a, nx, ny)
+            case (3); call transpose_bank_conflict_kernel<<<grid, block>>>(d_b, d_a, nx, ny)
+            case (4); call transpose_no_conflict_kernel<<<grid, block>>>(d_b, d_a, nx, ny)
+            end select
+            istat = cudaDeviceSynchronize()
+
+            istat = cudaEventRecord(ev_start, 0)
+            do i = 1, num_reps
+                select case (kernel_id)
+                case (1); call copy_shared_kernel<<<grid, block>>>(d_b, d_a, nx, ny)
+                case (3); call transpose_bank_conflict_kernel<<<grid, block>>>(d_b, d_a, nx, ny)
+                case (4); call transpose_no_conflict_kernel<<<grid, block>>>(d_b, d_a, nx, ny)
+                end select
+            end do
+        end if
+
+        istat = cudaEventRecord(ev_stop, 0)
+        istat = cudaEventSynchronize(ev_stop)
+        call check_cuda(istat, 'cudaEventSynchronize')
+        istat = cudaEventElapsedTime(t_ms, ev_start, ev_stop)
+
+        b = d_b
+        istat = cudaEventDestroy(ev_start)
+        istat = cudaEventDestroy(ev_stop)
+        deallocate(d_a, d_b)
+
+    contains
+        subroutine check_cuda(status, name)
+            integer, intent(in)          :: status
+            character(len=*), intent(in) :: name
+            if (status /= cudaSuccess) then
+                write(*, '(A, A, A, I0)') 'CUDA ERROR [', name, ']: ', status
+                stop
+            end if
+        end subroutine check_cuda
+    end subroutine run_kernel
+
+end module transpose_kernels
+
+
+program mat_transpose_compare
+    use cudafor
+    use transpose_kernels
+    implicit none
+
+    integer, parameter :: N        = 4096
+    integer, parameter :: NUM_REPS = 100
+    integer, parameter :: NBYTES   = 4
+
+    real, allocatable :: a(:,:), b_ref(:,:)
+    real, allocatable :: b_copy(:,:), b_naive(:,:), b_bank(:,:), b_nobank(:,:)
+
+    real    :: t_copy_ms, t_naive_ms, t_bank_ms, t_nobank_ms
+    real(8) :: t0, t1, bytes_rw, peak_bw
+    real(8) :: bw_copy, bw_naive, bw_bank, bw_nobank, bw_cpu
+
+    type(cudaDeviceProp) :: prop
+    integer :: istat
+
+    istat = cudaSetDevice(0)
+    call check_cuda(istat, 'cudaSetDevice')
+
+    istat = cudaGetDeviceProperties(prop, 0)
+    call check_cuda(istat, 'cudaGetDeviceProperties')
+
+    peak_bw  = 2.d0 * dble(prop%memoryClockRate) * dble(prop%memoryBusWidth) / 8.d6
+    bytes_rw = 2.d0 * dble(N) * dble(N) * dble(NBYTES)
+
+    allocate(a(N,N), b_ref(N,N), b_copy(N,N), &
+             b_naive(N,N), b_bank(N,N), b_nobank(N,N))
+
+    call random_seed()
+    call random_number(a)
+
+    ! --- CPU эталон ---
+    call cpu_time(t0)
+    b_ref = transpose(a)
+    call cpu_time(t1)
+    bw_cpu = bytes_rw / (t1 - t0) / 1.d9
+
+    ! --- GPU ядра ---
+    call run_kernel(1, a, b_copy,   t_copy_ms,   NUM_REPS)
+    call run_kernel(2, a, b_naive,  t_naive_ms,  NUM_REPS)
+    call run_kernel(3, a, b_bank,   t_bank_ms,   NUM_REPS)
+    call run_kernel(4, a, b_nobank, t_nobank_ms, NUM_REPS)
+
+    bw_copy   = bytes_rw / (dble(t_copy_ms)   / NUM_REPS * 1.d-3) / 1.d9
+    bw_naive  = bytes_rw / (dble(t_naive_ms)  / NUM_REPS * 1.d-3) / 1.d9
+    bw_bank   = bytes_rw / (dble(t_bank_ms)   / NUM_REPS * 1.d-3) / 1.d9
+    bw_nobank = bytes_rw / (dble(t_nobank_ms) / NUM_REPS * 1.d-3) / 1.d9
+
+    ! --- Результаты ---
+    write(*,'(A)') '=============================================================='
+    write(*,'(A30, 4X, A10, 4X, A8)') 'Routine', 'BW (GB/s)', '% peak'
+    write(*,'(A)') '--------------------------------------------------------------'
+    call print_row('shared memory copy',     bw_copy,   peak_bw)
+    call print_row('naive transpose',         bw_naive,  peak_bw)
+    call print_row('bank conflict transpose', bw_bank,   peak_bw)
+    call print_row('conflict-free transpose', bw_nobank, peak_bw)
+    write(*,'(A)') '--------------------------------------------------------------'
+    call print_row('CPU transpose',           bw_cpu,    peak_bw)
+    write(*,'(A)') '=============================================================='
+    write(*,*)
+
+    ! --- Проверка корректности ---
+    write(*,'(A,ES11.3)') 'max|naive       - CPU| = ', maxval(abs(b_naive  - b_ref))
+    write(*,'(A,ES11.3)') 'max|bank conf   - CPU| = ', maxval(abs(b_bank   - b_ref))
+    write(*,'(A,ES11.3)') 'max|no conflict - CPU| = ', maxval(abs(b_nobank - b_ref))
+
+    deallocate(a, b_ref, b_copy, b_naive, b_bank, b_nobank)
+
+contains
+
+    subroutine print_row(name, bw, peak)
+        character(*), intent(in) :: name
+        real(8),      intent(in) :: bw, peak
+        write(*,'(A30, 4X, F10.2, 4X, F7.1, A)') name, bw, bw/peak*100.d0, '%'
+    end subroutine print_row
+
+    subroutine check_cuda(status, name)
+        integer, intent(in)          :: status
+        character(len=*), intent(in) :: name
+        if (status /= cudaSuccess) then
+            write(*, '(A, A, A, I0)') 'CUDA ERROR [', name, ']: ', status
+            stop
+        end if
+    end subroutine check_cuda
+
+end program mat_transpose_compare
